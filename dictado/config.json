@@ -5,8 +5,8 @@
     "segundos_para_enviar": 3.0,
     "segundos_para_transcribir": 0.7,
     "fin_turno": true,
-    "segundos_turno_acabado": 1.5,
-    "umbral_turno": 0.9,
+    "segundos_turno_acabado": 1.8,
+    "umbral_turno": 0.97,
     "microfono": null,
     "enviar_automatico": true,
     "duracion_minima_frase": 0.4,
@@ -22,5 +22,8 @@
     ],
     "interrumpir_hablando": false,
     "filtro_otras_personas": true,
-    "ganancia_micro": 2.5
+    "ganancia_micro": 2.5,
+    "pausa_rapida": false,
+    "trozo_largo": 6.0,
+    "trozo_maximo": 10.0
 }

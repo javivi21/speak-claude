@@ -54,7 +54,7 @@ def main():
     # Instancia unica (05-oct): varios activar.ps1 a la vez dejaban tres vigilantes.
     import ctypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _mutex = k32.CreateMutexW(None, False, "Local\\GuardianDictadoClaude")
+    _mutex = k32.CreateMutexW(None, False, "Local\\GuardianDictadoUsuario")
     if ctypes.get_last_error() == 183:
         return 0
     PID_PROPIO.write_text(str(os.getpid()))

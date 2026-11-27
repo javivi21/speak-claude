@@ -102,8 +102,9 @@ def resumen_hablado(bruto):
     # se van juntando frases enteras hasta llenar el presupuesto: cortar a dos
     # fijas dejaba fuera lo importante en las respuestas largas
     salida = ""
-    for frase in frases:
-        if salida and len(salida) + 1 + len(frase) > MAX_CARACTERES:
+    for n, frase in enumerate(frases):
+        # 05-nov: sin linea VOZ: solo se dicen las 2 primeras frases (antes leia casi todo)
+        if n >= 2 or (salida and len(salida) + 1 + len(frase) > MAX_CARACTERES):
             break
         salida = f"{salida} {frase}".strip()
     salida = salida.strip(" .,")
@@ -131,7 +132,7 @@ def sin_jerga(t):
     t = re.sub(r"`[^`]*`", " ", t)
     t = re.sub(r"\S+\.(py|ps1|md|json|log|txt|js|ts|wav|onnx|exe)(:\d+(-\d+)?)?", " ", t)
     t = re.sub(r"\w*_\w+", " ", t)
-    t = re.sub(r"\b[a-z]+[A-Z]\w*", " ", t)  # 05-oct: sin \b dejaba "DeporWeb" en "D"
+    t = re.sub(r"\b[a-z]+[A-Z]\w*", " ", t)  # 05-oct: sin \b dejaba "iPhone" en "i"
     t = re.sub(r"\w+\(\)", " ", t)
     t = re.sub(r"\b[0-9a-fx]{6,}\b", " ", t)  # códigos tipo 0x00000008
     # los números normales SÍ se dicen (horas, segundos, cantidades): Piper los lee bien

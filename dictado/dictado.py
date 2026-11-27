@@ -26,6 +26,7 @@ for _sub in ("cublas", "cudnn", "cuda_nvrtc"):
             os.add_dll_directory(str(_dll))
 
 import ctypes
+import ctypes.wintypes
 
 import numpy as np
 import pyperclip
@@ -99,9 +100,16 @@ def enfocar_ventana(hwnd):
     user32.AllowSetForegroundWindow(0xFFFFFFFF)     # ASFW_ANY
     for intento in range(12):
         fg = user32.GetForegroundWindow()
-        if fg and fg != hwnd and "notific" in _titulo(fg).lower():
+        # 17-oct: tambien el panel de teclado/emojis ("Experiencia de entrada de Windows",
+        # TextInputHost) se quedaba delante y se perdian frases enteras
+        t = _titulo(fg).lower() if fg else ""
+        if fg and fg != hwnd and ("notific" in t or "experiencia de entrada" in t or "input experience" in t):
+            user32.keybd_event(0x1B, 0, 0, 0)  # ESC cierra el panel de entrada
+            user32.keybd_event(0x1B, 0, 2, 0)
             user32.PostMessageW(fg, 0x0010, 0, 0)  # WM_CLOSE
             user32.ShowWindow(fg, 6)  # SW_MINIMIZE
+            # 18-oct: el aviso siguió delante ~1 min pese a WM_CLOSE: ocultarlo del todo
+            user32.ShowWindow(fg, 0)  # SW_HIDE
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
         if user32.IsIconic(hwnd):
@@ -135,7 +143,7 @@ DEFAULTS = {
     "ventanas_permitidas": ["claude", "cmd", "powershell", "terminal", "windows terminal"],
     # Palabras que Whisper debe favorecer (nombres propios que oye mal) y
     # correcciones seguras aplicadas al texto ya transcrito. Añadir aquí lo que
-    # el usuario diga y salga mal escrito.
+    # El usuario diga y salga mal escrito.
     # VACÍO a propósito (21-sep): con hotwords, Whisper escribió la propia lista
     # ("Claude, Sonnet, ...") al oír ruido. Si algún día se usa, el filtro
     # de es_alucinacion ya descarta un texto formado solo por estas palabras.
@@ -153,15 +161,24 @@ PREROLL_BLOQUES = 32  # ~1 s previo (14-oct: se comía las primeras palabras; an
 # cada TROZO_CON_JARVIS s para poder transcribirla y decidir si es eco o el usuario.
 TROZO_CON_JARVIS = 1.0  # 2,0 tardaba demasiado: "para" llegaba con Jarvis ya callado
 SILENCIO_CON_JARVIS = 0.3  # s de silencio que cierran un trozo mientras Jarvis habla
+MICRO_PAUSA = 0.15  # s: hueco entre palabras donde se corta un trozo largo (27-nov)
 MUESTRAS = Path(__file__).parent / "muestras_voz"  # trozos etiquetados (voz del usuario / eco)
 MUESTRAS_MAX = 600
 CONTEXTO_HUELLA = 1.0  # s del trozo anterior que se añaden para la huella (total ~2 s)
 APRENDER_CADA = 20  # frases nuevas con Jarvis callado entre pasadas de aprendizaje
 HUELLA_VETO_CORTE = 0.10  # una orden de corte solo se ignora si la huella es < -0,10
-ECO_QUE_ES_USUARIO = 0.15  # dif. el usuario-eco por encima de la cual un 'eco' por texto no se guarda como eco
+ECO_QUE_ES_USUARIO = 0.15  # dif. El usuario-eco por encima de la cual un 'eco' por texto no se guarda como eco
 ENVIO_RUIDO_MIN = 0.45  # parecido al usuario que debe tener lo pegado para el envío pese al ruido
-HUELLA_MARGEN = 0.10  # dif. el usuario-eco para darle la razón al usuario (TitaNet 03-oct: el usuario 100 %, eco 1 %)
-COLA_ECO = 2.5  # s tras callarse Jarvis en que lo oído aún se compara con su texto
+# 30-oct: voces de un vídeo/podcast se colaron con huella >= 0,45 justo después de otra voz ajena
+ENVIO_RUIDO_MIN_TRAS_AJENA = 0.65
+VENTANA_AJENA = 30.0  # s tras oír a otra persona en que lo corto (1-2 palabras) no se envía solo
+HUELLA_ENCIMA_CORTA = 0.12  # con Jarvis hablando, frase de < 8 palabras que no cuadra con su texto
+RESPUESTAS_CORTAS = {"si", "no", "vale", "sigo", "sigue", "venga", "ok", "claro", "bien", "hazlo",
+                     "dale", "exacto", "correcto", "adelante", "si si", "no no", "vale vale"}
+HUELLA_MARGEN = 0.10  # dif. El usuario-eco para darle la razón al usuario (TitaNet 03-oct: el usuario 100 %, eco 1 %)
+RECIENTE_JARVIS = 15.0  # s tras hablar Jarvis en que su texto aún sirve para recortar eco tardío
+ECO_RECORTE_VOZ_MAX = 0.25  # con huella del usuario >= esto no se recorta nada (es todo suyo)
+COLA_ECO = 2.5 # s tras callarse Jarvis en que lo oído aún se compara con su texto
 MEMORIA_ECO = 12.0  # s de textos de Jarvis con los que se compara lo oído
 
 
@@ -214,6 +231,16 @@ ALUCINACIONES = (
 )
 
 
+_BUCLE = re.compile(r"\b(\w+)([\s,.!¡?¿]+\1\b){4,}[.,!?]*", re.IGNORECASE)
+
+
+def comprimir_bucles(texto):
+    """Whisper con ruido (ducha, 23-oct-2026) entra en bucle: "No, no, no, no..." x40.
+    No se descarta (un "no, no" del usuario para cortar tiene que pasar): 5 o más veces
+    seguidas la misma palabra se dejan en dos ("No, no")."""
+    return _BUCLE.sub(lambda m: f"{m.group(1)}, {m.group(1).lower()}", texto or "")
+
+
 def es_alucinacion(texto):
     limpio = texto.lower().strip(" .,!¡?¿-")
     if not limpio:
@@ -229,10 +256,18 @@ def es_alucinacion(texto):
         return True
     # Inventos de Whisper con ruido de fondo que solo se descartan si son la frase
     # entera ("Bye." se coló dos veces el 02-oct sin que nadie hablara)
-    if re.sub(r"[^a-z ]", "", sin_tildes).strip() in (
-            "bye", "bye bye", "byebye", "gracias", "muchas gracias", "gracias gracias",
-            "gracias gracias gracias"):
-        return True  # "¡Gracias!" suelto con ruido del PC (13-oct-2026)
+    # "¡Gracias!" suelto con ruido del PC (13-oct-2026); el 19-oct entró "Gracias." x9
+    # en un solo trozo, así que vale cualquier número de repeticiones.
+    solo_letras = re.sub(r"[^a-z ]", " ", sin_tildes).split()
+    if solo_letras and all(w in ("bye", "byebye", "gracias", "muchas") for w in solo_letras) \
+            and solo_letras != ["muchas"]:
+        return True
+    # Tos o carraspeo transcritos como palabra suelta ("Cough Cough1", 14-oct-2026):
+    # solo si TODO el texto son esas palabras.
+    palabras = re.sub(r"[^a-z ]", " ", sin_tildes).split()
+    if palabras and all(w in ("cough", "coughs", "coughing", "cof", "kof", "caju", "cahu",
+                              "kaju", "ejem", "ahem", "achis", "atchoo") for w in palabras):
+        return True
     # Muletilla de Whisper con ruido: "Subtitulos realizados por la comunidad de
     # Amara.org". Solo se descarta ese patron: una frase real del usuario que hable de
     # subtitulos ("poner subtitulos en italiano") debe pasar (24-sep-2026).
@@ -243,7 +278,7 @@ def es_alucinacion(texto):
 
 def solo_nombres(texto, nombres):
     """True si el texto es solo una lista de 2 o más de esos nombres (Whisper la
-    inventa con ruido si conoce palabras clave): 'Claude, Sonnet'."""
+    inventa con ruido si conoce palabras clave): 'Claude, Sonnet, Opus'."""
     resto = texto.lower()
     hallados = 0
     for n in sorted(nombres, key=len, reverse=True):
@@ -279,7 +314,10 @@ class Dictado:
         self.hay_texto_sin_enviar = False
         self.texto_dudoso = False
         self.espera_usuario = False  # 07-oct: texto de vídeo/altavoz pegado: no enviar por silencio
+        self.ultima_ajena = 0.0  # 16-oct: cuándo se oyó por última vez a otra persona
         self.umbral = None
+        self.reciente_jarvis = ("", 0.0)  # (lo último que dijo Jarvis, hasta cuándo sirve)
+        self.ultima_pausa = 0.0
         self.ultimo_f10 = 0.0
         self.huellas = None  # voz_usuario.Huellas al primer uso; False si no hay modelo
         self.altavoces = None  # captura de lo que suena por los altavoces (altavoces.py)
@@ -303,9 +341,14 @@ class Dictado:
         while not self.salir:
             try:
                 # dicho = lo que Jarvis decía mientras se grabó este trozo (None si callaba)
-                audio, dicho, contexto, fin = self.trabajos.get(timeout=0.3)
+                trabajo = self.trabajos.get(timeout=0.3)
+                audio, dicho, contexto, fin = trabajo[:4]
+                forzado = len(trabajo) > 4 and trabajo[4]  # 27-nov: trozo cortado a mitad de frase
             except queue.Empty:
                 continue
+            t_ini = time.time()
+            t_whisper = t_pegado = None
+            texto = bruto = ""
             try:
                 segmentos, _ = modelo.transcribe(
                     audio,
@@ -316,6 +359,7 @@ class Dictado:
                     word_timestamps=bool(self.cfg.get("filtro_tramos", False)),
                 )
                 segmentos = list(segmentos)
+                t_whisper = time.time() - t_ini
                 # Con ruido sin voz clara, Whisper inventa muletillas de YouTube
                 # ("suscribete al canal", "subtitulos por..."). Se descartan por
                 # fiabilidad del segmento y por lista negra.
@@ -342,6 +386,7 @@ class Dictado:
                         texto, tramos_quitados = limpio, True
                 for patron, bien in self.cfg["correcciones"].items():
                     texto = re.sub(patron, bien, texto, flags=re.IGNORECASE)
+                texto = comprimir_bucles(texto)
                 if es_alucinacion(texto) or solo_nombres(texto, self.cfg["palabras_clave_filtro"]):
                     print(f"  [descartado] \"{texto}\"")
                     texto = ""
@@ -356,11 +401,35 @@ class Dictado:
                     ajena, parecido = self._otra_persona(audio)
                     if ajena:
                         print(f"  [otra persona] \"{texto}\" voz {parecido:+.2f}")
+                        self.ultima_ajena = time.time()
                         texto = ""  # se guarda igual como 'solo': el aprendizaje la clasifica
-                    elif parecido is None or parecido < ENVIO_RUIDO_MIN:
+                    elif parecido is None or parecido < (
+                            ENVIO_RUIDO_MIN_TRAS_AJENA if time.time() - self.ultima_ajena < VENTANA_AJENA
+                            else ENVIO_RUIDO_MIN):
                         self.texto_dudoso = True
+                        # 24-oct 11:10: "y ahora este agua bien..." de una conversación en la
+                        # otra punta de la casa se envió: la frase anterior ya era ajena (+0,33)
+                        # y esta quedó entre 0,35 y 0,45, solo 'dudoso', que no frena el envío
+                        # por silencio. Con otra persona hablando hace poco, se retiene
+                        if time.time() - self.ultima_ajena < VENTANA_AJENA:
+                            self.espera_usuario = True
+                            print(f"  [dudoso tras otras voces] \"{texto[:60]}\" voz "
+                                  + (f"{parecido:+.2f}" if parecido is not None else "?")
+                                  + ": espera al usuario")
                     else:
                         self.espera_usuario = False  # voz clara del usuario: ya se puede enviar
+                        # 30-oct: se coló "próximo fin de semana..." sin rastro de huella en el log
+                        print(f"  [voz aceptada] \"{texto[:50]}\" huella {parecido:+.2f}")
+                elif (texto and dicho is None and not tramos_quitados
+                      and time.time() - self.ultima_ajena < VENTANA_AJENA):
+                    # 16-oct 11:37-15:58: con gente hablando en la habitación se colaron y se
+                    # enviaron "la secundaria", "No.", "el convencimiento", "Muy bien.": con 1-2
+                    # palabras no se mira la huella. No se tiran (un "Sí." del usuario no se puede
+                    # perder), pero si acaba de hablar otra persona se quedan pegados sin enviar
+                    # hasta que el usuario diga algo que la huella reconozca
+                    self.texto_dudoso = True
+                    self.espera_usuario = True
+                    print(f"  [corto con otras voces] \"{texto[:60]}\": espera al usuario")
                 elif texto and dicho is None and tramos_quitados:
                     # 04-oct 19:09: con el vídeo sonando no se tira por huella (el usuario mezclado
                     # da poco), pero tampoco se envía solo "pese al ruido": se coló "Es una
@@ -369,7 +438,7 @@ class Dictado:
                     # voces): con altavoz sonando nunca hay envío automático pese al ruido
                     # 07-oct 17:40: la captura de altavoces incluye la voz reciente de Claude y
                     # frases normales del usuario quedaban retenidas 20 s: si la huella dice que es
-                    # el usuario con claridad (>= ENVIO_RUIDO_MIN) no se retiene
+                    # El usuario con claridad (>= ENVIO_RUIDO_MIN) no se retiene
                     parecido_alt = None
                     if len(texto.split()) > 2:
                         try:
@@ -385,13 +454,28 @@ class Dictado:
                               + (f" (huella {parecido_alt:+.2f})" if parecido_alt is not None else ""))
                 if texto and dicho is not None:
                     texto, etiqueta = self._filtrar_eco(texto, dicho, audio, contexto)
+                elif texto:
+                    antes_tardio = texto
+                    texto = self._quitar_eco_tardio(texto, audio)
+                    if texto != antes_tardio:
+                        etiqueta = "dudoso"
                 if bruto:
                     self._guardar_muestra(audio, etiqueta, bruto)
                 if texto:
+                    texto = self._unir_parcial(texto, forzado)
+                    t_p = time.time()
                     self._pegar(texto)
+                    t_pegado = time.time() - t_p
             except Exception as exc:
                 print(f"  [error transcribiendo] {exc}", file=sys.stderr)
             finally:
+                # 23-nov: medir dónde se va el tiempo (cola / Whisper / filtros / pegar)
+                if bruto and t_whisper is not None:
+                    ahora = time.time()
+                    print(f"  [tiempo] audio {len(audio) / SAMPLE_RATE:.1f} s | cola {t_ini - fin:.2f} | "
+                          f"whisper {t_whisper:.2f} | filtros {ahora - t_ini - t_whisper - (t_pegado or 0):.2f}"
+                          + (f" | pegar {t_pegado:.2f}" if t_pegado is not None else "")
+                          + f" | desde cierre del trozo {ahora - fin:.2f} s")
                 with self.lock:
                     self.pendientes -= 1
 
@@ -414,21 +498,90 @@ class Dictado:
         """05-oct: en la app de escritorio de Claude activar la ventana no basta: el
         cursor se queda donde estuviera (navegador, archivos...) y el texto no entraba
         si el usuario no pinchaba en la caja. Por accesibilidad (UIA) se busca el editor
-        "Prompt" (tiptap/ProseMirror) y se le da el foco. Si falla, sigue como antes."""
+        "Prompt" (tiptap/ProseMirror) y se le da el foco. Si falla, sigue como antes.
+        18-oct: con una foto abierta/ampliada en la app (panel o visor) SetFocus no
+        llegaba a la caja y el Ctrl+V se perdía en la foto sin avisar. Ahora se comprueba
+        que la caja tiene el foco; si no: clic en la caja (y ratón a su sitio), y si
+        tampoco, ESC para cerrar el visor y otra vez. Devuelve False si no lo consigue,
+        y la frase queda en espera en vez de perderse."""
         try:
             import uiautomation as auto
             with auto.UIAutomationInitializerInThread():
                 ventana = auto.ControlFromHandle(hwnd)
                 if not ventana or ventana.ClassName != "Chrome_WidgetWin_1":
-                    return  # terminal/cmd: no hace falta
-                caja = auto.EditControl(searchFromControl=ventana, searchDepth=60,
-                                        Compare=lambda c, d: "ProseMirror" in (c.ClassName or ""))
-                if caja.Exists(0.3, 0.1):
-                    if "ProseMirror-focused" not in (caja.ClassName or ""):
+                    return True  # terminal/cmd: no hace falta
+
+                def buscar():
+                    return auto.EditControl(searchFromControl=ventana, searchDepth=60,
+                                            Compare=lambda c, d: "ProseMirror" in (c.ClassName or ""))
+
+                def enfocada(c):
+                    try:
+                        if "ProseMirror-focused" in (c.ClassName or ""):
+                            return True
+                        f = auto.GetFocusedControl()
+                        return bool(f) and "ProseMirror" in (f.ClassName or "")
+                    except Exception:
+                        return False
+
+                # 23-nov: camino rápido. Si el foco ya está en la caja del prompt (lo normal
+                # tras enfocar la ventana) no se recorre el árbol UIA (~0,4 s por frase)
+                # 23-nov 14:50: cada búsqueda UIA sin Exists() reintentaba hasta 10 s (log:
+                # pegar 4-18 s y cola de 17 s). Tope global 1 s y, tras enfocar la ventana,
+                # se espera hasta 0,5 s a que Chromium devuelva el foco a la caja solo.
+                try:
+                    auto.SetGlobalSearchTimeout(1.0)
+                except Exception:
+                    pass
+                for _ in range(10):
+                    try:
+                        f0 = auto.GetFocusedControl()
+                        if f0 and "ProseMirror" in (f0.ClassName or ""):
+                            return True
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+
+                for intento in ("setfocus", "clic", "esc"):
+                    caja = buscar()
+                    if not caja.Exists(0.4, 0.1):
+                        if intento == "esc":
+                            break
+                        if intento == "clic":
+                            # sin caja visible (visor a pantalla completa): ESC y reintento
+                            user32.keybd_event(0x1B, 0, 0, 0)
+                            user32.keybd_event(0x1B, 0, 2, 0)
+                            time.sleep(0.25)
+                        continue
+                    if enfocada(caja):
+                        return True
+                    if intento == "setfocus":
                         caja.SetFocus()
-                        time.sleep(0.05)
+                    elif intento == "clic":
+                        r = caja.BoundingRectangle
+                        if r.width() > 0 and r.height() > 0:
+                            punto = ctypes.wintypes.POINT()
+                            user32.GetCursorPos(ctypes.byref(punto))
+                            user32.SetCursorPos(r.left + 30, (r.top + r.bottom) // 2)
+                            user32.mouse_event(0x0002, 0, 0, 0, 0)  # botón izq. abajo
+                            user32.mouse_event(0x0004, 0, 0, 0, 0)  # arriba
+                            time.sleep(0.05)
+                            user32.SetCursorPos(punto.x, punto.y)
+                    else:
+                        user32.keybd_event(0x1B, 0, 0, 0)
+                        user32.keybd_event(0x1B, 0, 2, 0)
+                        time.sleep(0.25)
+                        caja.SetFocus()
+                    time.sleep(0.12)
+                    if enfocada(caja):
+                        if intento != "setfocus":
+                            print(f"  [caja prompt] recuperada con {intento}")
+                        return True
+                print("  [caja prompt] sin foco (¿foto o visor delante?): frase en espera")
+                return False
         except Exception as exc:
             print(f"  [caja prompt] no enfocada: {exc}", file=sys.stderr)
+            return True
 
     def _con_foco_en_destino(self, accion):
         """Cambia el foco a la ventana destino, ejecuta `accion` y devuelve el
@@ -440,16 +593,25 @@ class Dictado:
             return False
         origen = user32.GetForegroundWindow()
         cambio = origen != destino
+        t0 = time.time()
         if cambio and not enfocar_ventana(destino):
             print("  [BLOQUEADO] no se pudo enfocar la ventana destino")
             return False
+        t1 = time.time()
         if cambio:
             time.sleep(0.08)
-        self._foco_en_caja_prompt(destino)
+        if not self._foco_en_caja_prompt(destino):
+            if cambio:
+                enfocar_ventana(origen)
+            return False
+        t2 = time.time()
         accion()
+        t3 = time.time()
         if cambio:
             time.sleep(0.05)
             enfocar_ventana(origen)
+        # 23-nov: desglose del pegado (ventana / caja / pegar / volver)
+        print(f"  [pegado] ventana {t1 - t0:.2f} | caja {t2 - t1:.2f} | accion {t3 - t2:.2f} | volver {time.time() - t3:.2f}")
         return True
 
     # --- destino Max (03-oct): el dictado también le habla a Max, el agente local ---
@@ -498,6 +660,21 @@ class Dictado:
             print(f"  [max no responde] {exc} -> perdido: \"{texto}\"")
             return False
 
+    def _unir_parcial(self, texto, forzado):
+        """27-nov: el texto entra a trozos mientras el usuario habla (corte cada ~6 s). Whisper
+        pone punto y mayúscula a cada trozo: al trozo cortado se le quita el punto final y
+        al que lo sigue se le pone minúscula (salvo nombres de palabras_clave o siglas)."""
+        seguia = getattr(self, "tras_forzado", False) and time.time() - getattr(self, "t_forzado", 0) < 15
+        if seguia and texto[:1].isupper() and not texto.split()[0].isupper():
+            primera = texto.split()[0].strip(".,;:!?¡¿")
+            protegidas = {p.lower() for p in self.cfg.get("palabras_clave", [])}
+            if primera.lower() not in protegidas and primera not in ("el usuario", "otra persona", "Claude"):
+                texto = texto[0].lower() + texto[1:]
+        if forzado and texto.endswith(".") and not texto.endswith(".."):
+            texto = texto[:-1]
+        self.tras_forzado, self.t_forzado = forzado, time.time()
+        return texto
+
     def _pegar(self, texto):
         if self._cambiar_destino(texto):
             return
@@ -515,13 +692,19 @@ class Dictado:
             print(f"  > [simulado] {texto}")
             return
 
+        # 18-oct: un aviso de Windows ("Notificación nueva") robó el foco ~1 min y se
+        # perdieron 4 frases. Ahora lo que no se puede pegar queda en espera y sale
+        # delante de la siguiente frase en cuanto el foco vuelve.
+        pendiente = getattr(self, "pendiente", [])
+        completo = " ".join(pendiente + [texto])
+
         def escribir():
             previo = ""
             try:
                 previo = pyperclip.paste()
             except Exception:
                 pass
-            pyperclip.copy((" " if self.hay_texto_sin_enviar else "") + texto)
+            pyperclip.copy((" " if self.hay_texto_sin_enviar else "") + completo)
             with self.teclado.pressed(Key.ctrl):
                 self.teclado.press("v")
                 self.teclado.release("v")
@@ -532,12 +715,18 @@ class Dictado:
                 pass
 
         if self._con_foco_en_destino(escribir):
+            if pendiente:
+                print(f"  [recuperado] {len(pendiente)} frase(s) en espera")
+            self.pendiente = []
             self.hay_texto_sin_enviar = True
             self.ultimo_texto = texto
             self.ultimo_pegado = time.time()
-            print(f"  > {texto}")
+            print(f"  > {completo}")
         else:
-            print(f"  [perdido] \"{texto}\"")
+            self.pendiente = pendiente + [texto]
+            self.hay_texto_sin_enviar = True  # así el envío automático reintenta pegarlo
+            self.ultimo_texto = texto
+            print(f"  [en espera] \"{texto}\" ({len(self.pendiente)} sin pegar)")
 
     def _enviar(self):
         if self.simulado:
@@ -550,17 +739,49 @@ class Dictado:
             self.teclado.press(Key.enter)
             self.teclado.release(Key.enter)
 
-        self.hay_texto_sin_enviar = False
         self.texto_dudoso = False
         self.espera_usuario = False
         if self._a_max():
+            self.hay_texto_sin_enviar = False
             if self._enviar_a_max():
                 print("  [enviado a Max]")
             return
-        if self._con_foco_en_destino(pulsar_enter):
-            print("  [enviado]")
+        # 18-oct: si hay frases en espera, primero se pegan; si no hay foco, no se
+        # pulsa Enter y se reintenta en el siguiente ciclo (en vez de perderlo).
+        pendiente = getattr(self, "pendiente", [])
+        if pendiente:
+            completo = " ".join(pendiente)
+
+            def pegar_y_enter():
+                previo = ""
+                try:
+                    previo = pyperclip.paste()
+                except Exception:
+                    pass
+                pyperclip.copy((" " if self.hay_texto_sin_enviar else "") + completo)
+                with self.teclado.pressed(Key.ctrl):
+                    self.teclado.press("v")
+                    self.teclado.release("v")
+                time.sleep(0.15)
+                try:
+                    pyperclip.copy(previo)
+                except Exception:
+                    pass
+                pulsar_enter()
+            accion = pegar_y_enter
         else:
-            print("  [enter perdido]")
+            accion = pulsar_enter
+        if self._con_foco_en_destino(accion):
+            if pendiente:
+                print(f"  [recuperado] > {completo}")
+            self.pendiente = []
+            self.hay_texto_sin_enviar = False
+            print("  [enviado]")
+            self._reanudar_jarvis()  # 22-oct: el usuario acabó; Jarvis retoma lo que le faltaba
+        else:
+            self.hay_texto_sin_enviar = True
+            self.ultimo_pegado = time.time()
+            print("  [enter en espera] sin foco, reintento en unos segundos")
 
     def _turno_acabado(self, turno, silencio):
         """Probabilidad de que el usuario haya terminado (Smart Turn), o None si no hay modelo.
@@ -688,9 +909,26 @@ class Dictado:
             return texto, False
         # 05-oct 19:30: un "Sí." del usuario se tiraba porque Jarvis/vídeo también dijo "sí".
         # Respuestas de 1-2 palabras no se restan: perder un "sí" bloquea la conversación
-        if len(texto.split()) <= 2:
+        # 20-oct 13:50: "No me está(s)" (3 palabras, el usuario empezando mientras Jarvis acababa)
+        # se tiraba entero como eco y se perdía la primera palabra: ahora también hasta 3
+        if len(texto.split()) <= 3:
             return texto, False
         resto = eco.restar(texto, oido_altavoz)
+        # 20-oct 13:50: si se tira TODA una frase corta (hasta 6 palabras) pero la huella
+        # dice que es el usuario (>= OTRA_PERSONA), no era eco: se conserva
+        # 29-oct 11:48: con 4-6 palabras ERA SIEMPRE Jarvis ("a ruido del micrófono", "He mirado el
+        # repositorio": huella +0,35..+0,50 en la ventana de 8 s, que arrastra audio del usuario, y la misma
+        # frase salía eco -0,35 un instante después) y se colaba como si fuera el usuario. Solo hasta 3
+        # palabras, y además la huella tiene que preferir al usuario sobre el eco por margen.
+        if not resto.strip() and len(texto.split()) <= 3:
+            try:
+                import voz_usuario
+                p = self._parecidos(audio[-8 * SAMPLE_RATE:])
+                if p is not None and p[0] >= voz_usuario.OTRA_PERSONA and p[0] - p[1] >= HUELLA_MARGEN:
+                    print(f"  [altavoz] conservado (huella el usuario {p[0]:+.2f}): \"{texto[:60]}\"")
+                    return texto, False
+            except Exception as exc:
+                print(f"  [altavoces] huella no medida: {exc}", file=sys.stderr)
         antes, quedan = len(texto.split()), len(resto.split())
         if antes >= 10 and quedan <= antes * 0.5:
             # 04-oct 19:09: de 45 palabras del vídeo quedó "deber." y se pegó. 19:13: de 88
@@ -782,11 +1020,17 @@ class Dictado:
             ajena, parecido = self._otra_persona(audio)
             if ajena:
                 print(f"  [otra persona] \"{texto[:80]}\" voz {parecido:+.2f}")
+                self.ultima_ajena = time.time()
                 return "", "dudoso"
         if eco.es_corte(texto, dicho):
             # "¡para!" tiene que cortar rápido y con 1 s la huella duda más: solo se
             # ignora la orden si la voz es CLARAMENTE la de Jarvis
             if dif is not None and dif < -HUELLA_VETO_CORTE:
+                print(f"  [eco por voz] \"{texto}\"{voz}")
+                return "", "eco"
+            # 03-nov: "Para el 3.11.2." (+0,03/-0,11) era Jarvis leyendo una fecha: "para" dentro
+            # de una frase solo vale como corte si la voz avala al usuario; la orden suelta sigue igual
+            if not eco.solo_corte(texto) and dif2 is not None and dif2 <= HUELLA_MARGEN:
                 print(f"  [eco por voz] \"{texto}\"{voz}")
                 return "", "eco"
             self._callar_jarvis()
@@ -796,22 +1040,45 @@ class Dictado:
             print(f"  [eco] \"{texto}\"{voz}")
             # 07-oct 20:27: "Sí."/"Sigo." del usuario (voz +0,11..+0,23) se tiraron como eco porque
             # Jarvis acababa de decir "sí o no"/"sigo": respuesta corta con su voz = es el usuario
-            if len(texto.split()) <= 3 and dif is not None and (dif >= 0.10 or (dif2 is not None and dif2 >= 0.15)):
-                self._callar_jarvis()
+            # 03-nov: con la voz Edge grave el eco da +0,10..+0,20 ("bonos.", "profesores."): la huella
+            # ya no separa; solo pasan las respuestas típicas del usuario
+            if (eco.normalizar(texto).strip() in RESPUESTAS_CORTAS and dif is not None
+                    and (dif >= 0.10 or (dif2 is not None and dif2 >= 0.15))):
+                self._pausar_jarvis()
                 print(f"  [respuesta corta del usuario encima de Jarvis]{voz}")
                 return texto, "encima"
+            # 22-oct: "Sí." del usuario (+0,13) + eco de Jarvis en el mismo grupo: no se tira
+            # todo ni se envía todo. Se quita el eco y se queda lo del usuario (si la voz lo avala)
+            if dif is not None and (dif >= 0.10 or (dif2 is not None and dif2 >= 0.15)):
+                resto = eco.recortar(texto, dicho)
+                if resto and resto != texto:
+                    self._pausar_jarvis()
+                    print(f"  [eco recortado] \"{texto[:80]}\" -> \"{resto[:60]}\"{voz}")
+                    return resto, "encima"
             # 03-oct: el usuario dictaba "venga", "vamos", "a ver" mientras Jarvis decía lo mismo:
             # el texto lo daba por eco y se guardaba como eco con SU voz, ensuciando el
             # perfil del eco (confusión 1 % -> 6 %). Si la huella dice claramente el usuario, se
             # guarda como 'dudoso' (no entrena nada).
             return "", ("dudoso" if dif2 is not None and dif2 > ECO_QUE_ES_USUARIO else "eco")
-        if dif2 is not None and dif2 <= HUELLA_MARGEN:
+        # 03-nov: "Bueno, siguen en el..." (+0,11) y "Seis del auto" (+0,20) eran Jarvis mal oído
+        margen = HUELLA_ENCIMA_CORTA if len(texto.split()) < 8 else HUELLA_MARGEN
+        if dif2 is not None and dif2 <= margen:
             # el texto no cuadra con lo que dice Jarvis, pero la voz es la suya: eco mal oído
             print(f"  [eco por voz] \"{texto}\"{voz}")
             return "", "eco"
-        # ni eco ni orden, y la voz es del usuario (o no se sabe): Jarvis se calla
-        self._callar_jarvis()
-        print(f"  [el usuario por encima: Jarvis callado]{voz}")
+        # 22-oct: grupo mixto (el usuario + cola del eco de Jarvis): se quita el eco antes de enviar,
+        # salvo que la voz diga claramente que todo es del usuario
+        if dif2 is None or dif2 < ECO_RECORTE_VOZ_MAX:
+            resto = eco.recortar(texto, dicho)
+            if resto != texto:
+                print(f"  [eco recortado] \"{texto[:80]}\" -> \"{resto[:60]}\"{voz}")
+                texto = resto
+                if not texto:
+                    return "", "eco"
+        # ni eco ni orden, y la voz es del usuario (o no se sabe): Jarvis se calla y,
+        # cuando el usuario acabe, retoma lo que le faltaba (pausa, no corte)
+        self._pausar_jarvis()
+        print(f"  [el usuario por encima: Jarvis en pausa]{voz}")
         return texto, "encima"
 
     def _guardar_muestra(self, audio, etiqueta, texto):
@@ -842,16 +1109,47 @@ class Dictado:
         except Exception as exc:
             print(f"  [muestra no guardada] {exc}", file=sys.stderr)
 
-    def _callar_jarvis(self):
-        """Pide a la voz de Claude que se calle (el usuario le ha hablado por encima)."""
+    def _cmd_jarvis(self, cmd):
         import socket
 
         try:
             with socket.create_connection(("127.0.0.1", 50321), timeout=1) as s:
-                s.sendall(b'{"cmd":"parar"}\n')
-                s.recv(16)
+                s.sendall(('{"cmd":"%s"}\n' % cmd).encode())
+                return s.recv(32).decode("utf-8", "replace")
         except OSError:
-            pass
+            return ""
+
+    def _callar_jarvis(self):
+        """Pide a la voz de Claude que se calle del todo (orden de corte: «¡para!»)."""
+        self._cmd_jarvis("parar")
+
+    def _pausar_jarvis(self):
+        """El usuario habla por encima: Jarvis calla ya pero guarda lo que le faltaba (22-oct)."""
+        self._cmd_jarvis("pausar")
+        self.ultima_pausa = time.time()
+
+    def _reanudar_jarvis(self):
+        """El usuario ha terminado (texto enviado): Jarvis retoma lo interrumpido."""
+        threading.Thread(target=self._cmd_jarvis, args=("reanudar",), daemon=True).start()
+
+    def _latido_jarvis(self):
+        threading.Thread(target=self._cmd_jarvis, args=("latido",), daemon=True).start()
+
+    def _quitar_eco_tardio(self, texto, audio):
+        """Eco de Jarvis que llega cuando ya se había callado y la ventana de eco cerró
+        (22-oct: "Te he preparado las..." se envió como si lo dijera el usuario). Se compara con
+        lo que dijo hace poco; si la voz es claramente la del usuario no se toca."""
+        reciente, hasta = self.reciente_jarvis
+        if not reciente or time.time() > hasta:
+            return texto
+        resto = eco.recortar(texto, reciente)
+        if resto == texto:
+            return texto
+        dif = self._huella(audio)
+        if dif is not None and dif >= ECO_RECORTE_VOZ_MAX:
+            return texto
+        print(f"  [eco tardío] \"{texto[:80]}\" -> \"{resto[:60]}\"")
+        return resto
 
     def _tecla(self, tecla):
         if tecla == Key.f9:
@@ -931,17 +1229,30 @@ class Dictado:
             silencio = 0.0
             dur_bloque = BLOQUE / SAMPLE_RATE
             interruptor = Interruptor(self.cfg)
+            # 26-oct PAUSA RÁPIDA con altavoces: pausa (no corta) a Jarvis en ~0,4 s cuando la
+            # voz del usuario llega mucho más fuerte que el eco, sin esperar a que Whisper transcriba
+            # el trozo. Umbrales medidos sobre muestras_voz reales (eco 0/447 falsos, el usuario
+            # encima ~55-77 %); pausar es reversible (retoma solo si no hay voz del usuario).
+            rapido = Interruptor({"interrumpir_hablando": True, "interrumpir_rms_minimo": 0.025,
+                                  "interrumpir_factor": 1.5, "interrumpir_bloques": 5,
+                                  "interrumpir_ventana": 16, "interrumpir_probabilidad": 0.7,
+                                  "interrumpir_calentamiento": 16})
+            rapida_sonando = False
+            pausa_rapida = [0.0]
             jarvis_sonando = False
             ignorar_marca_hasta = 0.0
             dicho, dicho_hasta = "", 0.0  # lo último que dijo Jarvis y hasta cuándo vale
             historial = deque()  # (momento, texto) de lo que ha ido diciendo Jarvis
 
+            latido_jarvis = [0.0]
             previo = [None, 0.0]  # último trozo encolado y cuándo (contexto para la huella)
             turno = deque(maxlen=int(8 / dur_bloque))  # últimos 8 s, para Smart Turn
             turno_evaluado = False  # Smart Turn se mira una vez por pausa
             revision_ruido = [0.0]  # última vez que se miró si el "habla" de fondo es el usuario
+            parrafo = [0.0]  # último corte forzado (el usuario hablando largo): 27-nov
+            ajena_seguida = [0]
 
-            def encolar(audio):
+            def encolar(audio, forzado=False):
                 if len(audio) / SAMPLE_RATE < self.cfg["duracion_minima_frase"]:
                     return
                 # La huella acierta más con 2 s que con 1 s (medido 02-oct: el usuario 90 % /
@@ -954,13 +1265,13 @@ class Dictado:
                 with self.lock:
                     self.pendientes += 1
                 self.trabajos.put((audio, dicho if time.time() < dicho_hasta else None, contexto,
-                                   time.time()))
+                                   time.time(), forzado))
 
             # ajustes que se pueden tocar en config.json sin reiniciar (03-oct)
             EN_CALIENTE = ("fin_turno", "segundos_turno_acabado", "umbral_turno",
                            "segundos_para_enviar", "filtro_otras_personas", "enviar_automatico",
                            "destino", "restar_altavoces", "empezar_a_hablar", "seguir_hablando",
-                           "ganancia_micro")
+                           "ganancia_micro", "pausa_rapida", "trozo_largo", "trozo_maximo")
             config_visto = [CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else 0, time.time()]
 
             while not self.salir:
@@ -1008,6 +1319,7 @@ class Dictado:
                         historial.popleft()
                     dicho = " ".join(t for _, t in historial) or actual or dicho
                     dicho_hasta = time.time() + COLA_ECO
+                    self.reciente_jarvis = (dicho, time.time() + RECIENTE_JARVIS)
                 elif jarvis:
                     # MÓDULO AURICULARES (por volumen). Jarvis habla: el micro no transcribe, pero si el usuario le habla
                     # por encima (más fuerte que el eco) se le calla y se le escucha
@@ -1034,6 +1346,40 @@ class Dictado:
                 probabilidad = detector(bloque)
                 turno.append(bloque)
 
+                if jarvis and self.cfg.get("pausa_rapida", True):
+                    if not rapida_sonando:
+                        rapida_sonando = True
+                        rapido.reiniciar()
+                    if rapido(bloque, probabilidad) is not None and not pausa_rapida[0]:
+                        n_r, e_r = rapido.ultimo
+                        print(f"  [pausa rápida] voz {n_r:.3f} > eco {e_r:.3f} {time.strftime('%H:%M:%S')}")
+                        pausa_rapida[0] = time.time()
+                        threading.Thread(target=self._pausar_jarvis, daemon=True).start()
+                elif rapida_sonando:
+                    rapida_sonando = False
+                if pausa_rapida[0] and time.time() - pausa_rapida[0] > 1.5:
+                    # pasado 1,5 s: si el usuario habla o hay texto suyo, sigue el flujo normal (latido y
+                    # reanudar al enviar); si no hay nada, era eco: Jarvis retoma ya (no a los 6 s)
+                    with self.lock:
+                        libre = self.pendientes == 0
+                    if hablando or self.hay_texto_sin_enviar:
+                        pausa_rapida[0] = 0.0
+                    elif libre:
+                        pausa_rapida[0] = 0.0
+                        print("  [pausa rápida] sin voz del usuario: Jarvis retoma")
+                        self._reanudar_jarvis()
+
+                # 22-oct: Jarvis en pausa porque el usuario habla. Mientras el usuario siga (voz ahora o
+                # texto recién pegado sin enviar) se le avisa cada segundo para que no retome;
+                # al enviar, _enviar manda 'reanudar'. Sin latidos retoma solo a los 6 s.
+                if (self.ultima_pausa and time.time() - latido_jarvis[0] > 1.0
+                        and time.time() - self.ultima_pausa < 120):
+                    latido_jarvis[0] = time.time()
+                    if (os.path.exists(str(Path(__file__).resolve().parent.parent / "voz" / "PAUSADA"))
+                            and (probabilidad > self.cfg["empezar_a_hablar"] or hablando
+                                 or (self.hay_texto_sin_enviar and time.time() - self.ultimo_pegado < 6))):
+                        self._latido_jarvis()
+
                 # Envío pese al ruido (03-oct): con música o un vídeo de fondo el detector
                 # cree que alguien sigue hablando, el silencio no llega nunca y el texto
                 # se quedaba sin enviar ("Suena bien." esperó hasta que el usuario volvió a
@@ -1055,7 +1401,15 @@ class Dictado:
                     if not ocupado:
                         reciente = np.concatenate(list(turno)[-int(2 / dur_bloque):])
                         ajena, parecido = self._otra_persona(reciente)
+                        # 27-nov: con el texto entrando a trozos mientras el usuario habla, una
+                        # huella fallida mandaría la frase a medias: se pide dos veces seguidas
+                        if ajena and time.time() - parrafo[0] < 8 and ajena_seguida[0] < 1:
+                            ajena_seguida[0] += 1
+                            ajena = False
+                        elif not ajena:
+                            ajena_seguida[0] = 0
                         if ajena:
+                            ajena_seguida[0] = 0
                             print(f"  [envío pese al ruido] lo que suena no es el usuario ({parecido:+.2f})")
                             self._enviar()
                             turno.clear()
@@ -1080,6 +1434,13 @@ class Dictado:
                     if jarvis and len(frase) * dur_bloque >= TROZO_CON_JARVIS:
                         encolar(np.concatenate(frase))
                         frase = []  # sigue 'hablando': el trozo siguiente empieza ya
+                    elif (not jarvis and self.cfg.get("trozo_maximo", 10.0)
+                          and len(frase) * dur_bloque >= float(self.cfg.get("trozo_maximo", 10.0))):
+                        # 27-nov: hablando sin pausa ni una micro-pausa: corte duro
+                        encolar(np.concatenate(frase), forzado=True)
+                        parrafo[0] = time.time()
+                        print(f"  [trozo largo] corte duro a {len(frase) * dur_bloque:.1f} s")
+                        frase = []
                     continue
 
                 preroll.append(bloque)
@@ -1089,10 +1450,19 @@ class Dictado:
                     frase.append(bloque)
                     # con Jarvis hablando se corta antes: un "¡para!" tiene que llegar ya
                     corte = SILENCIO_CON_JARVIS if jarvis else self.cfg["segundos_para_transcribir"]
-                    if silencio >= corte:
+                    # 27-nov: el usuario: "el dictado tarda mucho en cogerlo en la caja". Con 22 s
+                    # seguidos no se veía nada hasta el final. Pasados trozo_largo s se corta
+                    # en la primera micro-pausa entre palabras y el texto va entrando.
+                    largo = float(self.cfg.get("trozo_largo", 6.0) or 0)
+                    forzado = (not jarvis and largo and silencio < corte
+                               and silencio >= MICRO_PAUSA and len(frase) * dur_bloque >= largo)
+                    if silencio >= corte or forzado:
                         audio = np.concatenate(frase)
                         frase, hablando = [], False
-                        encolar(audio)
+                        encolar(audio, forzado=bool(forzado))
+                        if forzado:
+                            parrafo[0] = time.time()
+                            print(f"  [trozo largo] corte en micro-pausa a {len(audio) / SAMPLE_RATE:.1f} s")
                     continue
 
                 if not (self.cfg["enviar_automatico"] and self.hay_texto_sin_enviar):
@@ -1142,7 +1512,7 @@ def main():
     # dictados y cada frase llegaba triplicada. El pid se escribe tarde; el mutex no.
     import ctypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _mutex = k32.CreateMutexW(None, False, "Local\\DictadoVozClaude")
+    _mutex = k32.CreateMutexW(None, False, "Local\\DictadoVozUsuario")
     if not simulado and ctypes.get_last_error() == 183:
         print("YA HAY OTRO DICTADO EN MARCHA: salgo.")
         return

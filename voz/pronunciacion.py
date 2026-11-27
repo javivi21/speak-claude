@@ -40,7 +40,6 @@ MESES = ("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto
          "septiembre", "octubre", "noviembre", "diciembre")
 
 # Frases y números romanos (patrón, sustitución), antes que el diccionario.
-# Frases y números romanos (patrón, sustitución), antes que el diccionario.
 FRASES = [
     # fechas 24-09-2026 o 24/09/2026: Piper decía "veinticuatro cero nueve dos mil..."
     (re.compile(r"\b([0-3]?\d)[-/](0?[1-9]|1[0-2])[-/]((?:19|20)\d\d)\b"),
@@ -66,7 +65,7 @@ def pronunciable(texto):
 
 
 # --- Números en palabras (solo ElevenLabs, 14-oct-2026) -------------------------------
-# el usuario: "cuando dices números se te lía la boca". ElevenLabs lee mal las cifras sueltas
+# El usuario: "cuando dices números se te lía la boca". ElevenLabs lee mal las cifras sueltas
 # (teléfonos, pólizas, DNI, importes). Aquí se pasan a palabras antes de enviar el texto.
 # Piper NO pasa por aquí: lee bien las cifras y sus pruebas esperan los dígitos.
 _U = ["cero", "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete", "ocho", "nueve", "diez",
@@ -125,12 +124,19 @@ def _digitos(cifras, grupo=3):
     return ", ".join(trozos)
 
 
-_MASCULINAS_EN_A = r"(?!(?:d[ií]as?|problemas?|programas?|sistemas?|temas?|mapas?|idiomas?|climas?)\b)"
+_MASCULINAS_EN_A = r"(?!(?:d[ií]as?|problemas?|programas?|sistemas?|temas?|mapas?|idiomas?|climas?|teras?|gigas?|megas?)\b)"
 _FEMENINA = re.compile(r"\s+" + _MASCULINAS_EN_A + r"(?:\w*(?:a|as|ión|iones|ad|ades)|vez|veces)\b",
                        re.IGNORECASE)
 
 
-def _entero(txt, siguiente=""):
+_ETIQUETA = re.compile(r"(?:disco|volumen|bah[ií]a|raid|paso|opci[oó]n|punto|n[uú]mero|n[.º°]+|nivel|fase|"
+                       r"versi[oó]n|cap[ií]tulo|sesi[oó]n|m[oó]dulo|tarea|puerto|bloque|tipo|plan|fila|"
+                       r"columna|l[ií]nea|p[aá]gina|parte|caso|ronda|v[ií]a|unidad|n[oº])\s*$", re.IGNORECASE)
+_SIGUE_NOMBRE = re.compile(r"\s+(?!(?:de|del|en|y|o|u|a|al|por|con|para|que|se|es|sin|sobre|entre|hasta|"
+                           r"como|pero|si|ya|no|ni|lo|la|los|las|le|me|te)\b)[a-záéíóúüñ]{2,}", re.IGNORECASE)
+
+
+def _entero(txt, siguiente="", anterior=""):
     n = int(txt)
     if n > 999_999_999:
         return _digitos(txt)
@@ -138,8 +144,8 @@ def _entero(txt, siguiente=""):
     if pal.endswith("uno"):
         if _FEMENINA.match(siguiente or ""):
             pal = pal[:-3] + "una"
-        else:
-            pal = _apocope(pal)
+        elif _SIGUE_NOMBRE.match(siguiente or "") and not _ETIQUETA.search(anterior or ""):
+            pal = _apocope(pal)  # "un día"; en "Disco 1", "RAID 1", "1,5" y "1." se queda "uno"
     return pal
 
 
@@ -181,13 +187,60 @@ def numeros_a_letras(texto):
                lambda m: letras(int(m.group(0).replace(".", ""))), t)
     # enteros sueltos
     t = re.sub(r"(?<![\w.,])(\d+)(?!\w)",
-               lambda m: _entero(m.group(1), t[m.end():m.end() + 25]), t)
+               lambda m: _entero(m.group(1), t[m.end():m.end() + 25], t[max(0, m.start() - 14):m.start()]), t)
     return t
 
 
+_UNIDADES = {"TB": ("teras", "tera"), "GB": ("gigas", "giga"), "MB": ("megas", "mega"),
+             "W": ("vatios", "vatio"), "kW": ("kilovatios", "kilovatio"),
+             "VA": ("voltiamperios", "voltiamperio"), "Hz": ("hercios", "hercio")}
+# Cómo se dicen las siglas con vocales (las que no tienen vocales se deletrean solas)
+_SIGLAS = {"SAI": "sai", "NAS": "nas", "PC": "pe ce", "ADM": "a de eme", "IP": "i pe", "RAID": "reid",
+           "SMART": "esmart", "USB": "u ese be", "IA": "i a", "URL": "u erre ele", "API": "a pe i",
+           "CPU": "ce pe u", "GPU": "ge pe u", "RAM": "ram", "DNI": "de ene i", "NIE": "ene i e",
+           "SSD": "ese ese de", "HDD": "hache de de", "WIFI": "guifi", "IVA": "iva", "OK": "okey",
+           "UPS": "u pe ese", "LED": "led", "SMB": "ese eme be", "VPN": "uve pe ene"}
+_SIGLAS_RE = re.compile(r"(?<![\w.])(" + "|".join(sorted(_SIGLAS, key=len, reverse=True)) + r")(?![\w])")
+_SIN_VOCALES = re.compile(r"(?<![\w.])[BCDFGHJKLMNPQRSTVWXZ]{2,5}(?![\w.])")
+_CODIGO = re.compile(r"(?<![\w.])(?:[A-Za-z]+\d[A-Za-z0-9]*|\d+[A-Za-z][A-Za-z0-9]*)(?![\w.])")
+_NO_CODIGO = re.compile(r"\d+[kKpPgGhHmMsSnN]|[vV]\d+|\d+[ºªo]")
+
+
+def _deletrear(s):
+    """Letra a letra y cifra a cifra: 'BX750MI' -> 'be equis siete cinco cero eme i'."""
+    return " ".join(_LETRAS.get(c.upper(), c) if c.isalpha() else _U[int(c)] for c in s)
+
+
+def _codigo(m):
+    tok = m.group(0)
+    if len(tok) < 3 or _NO_CODIGO.fullmatch(tok):
+        return tok
+    return _deletrear(tok)
+
+
+def _unidad(m):
+    plural, singular = _UNIDADES[m.group(2)]
+    return m.group(1) + " " + (singular if m.group(1) == "1" else plural)
+
+
 def para_eleven(texto):
-    """Lo que se manda a ElevenLabs: frases (fechas...) y luego números en palabras."""
-    return numeros_a_letras(normalizar(texto))
+    """Lo que se manda a ElevenLabs: frases (fechas...), IPs, unidades, siglas y
+    códigos de modelo deletreados, y por último los números en palabras."""
+    t = normalizar(texto)
+    # IP 192.168.1.20 -> cada grupo como número, separados por "punto"
+    t = re.sub(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.]*\d)(?!\.\d)",
+               lambda m: " punto ".join(letras(int(g)) for g in m.groups()), t)
+    # 37 °C -> grados; 410 W, 1,5 TB, 900 VA -> vatios, teras, voltiamperios...
+    t = re.sub(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s?[°º]\s?C\b",
+               lambda m: m.group(1) + (" grado" if m.group(1) == "1" else " grados"), t)
+    t = re.sub(r"(?<![\w.,])(\d+(?:[.,]\d+)?)\s?(TB|GB|MB|kW|VA|Hz|W)\b", _unidad, t)
+    # unidad de disco Z: -> "unidad zeta"
+    t = re.sub(r"(?<![\w])([A-Z]):(?![\w/\\])",
+               lambda m: ("" if t[max(0, m.start() - 7):m.start()] == "unidad " else "unidad ") + _LETRAS[m.group(1)], t)
+    t = _SIGLAS_RE.sub(lambda m: _SIGLAS[m.group(1)], t)
+    t = _SIN_VOCALES.sub(lambda m: _deletrear(m.group(0)), t)
+    t = _CODIGO.sub(_codigo, t)
+    return numeros_a_letras(t)
 
 
 PAUSA_FRASES = 0.22  # segundos de silencio entre frases (a velocidad 1.0)
@@ -196,7 +249,7 @@ PAUSA_FRASES = 0.22  # segundos de silencio entre frases (a velocidad 1.0)
 ABREVIATURAS = ("sr", "sra", "dr", "dra", "vs", "etc", "ej", "pág", "núm", "aprox", "p")
 
 # Expresividad por frase según cómo termina. Las afirmaciones quedan estables (lo que
-# el usuario eligió, 21-sep). MEDIDO ese día: noise_scale NO mueve el tono (0,3 -> 1,2 da 2,43
+# El usuario eligió, 21-sep). MEDIDO ese día: noise_scale NO mueve el tono (0,3 -> 1,2 da 2,43
 # -> 2,54 semitonos, dentro del ruido de +-0,24), así que se usan palancas que sí
 # responden: ritmo, tono de la frase (vocoder de fase) y energía.
 #   "?": el tono sube en el último tramo (entonación de pregunta).

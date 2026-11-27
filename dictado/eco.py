@@ -1,6 +1,6 @@
 """¿Lo que ha oído el micro es Jarvis (eco de los altavoces) o es el usuario?
 
-Idea tomada de otro proyecto de voz (función isEcho): mientras la voz de Claude
+Idea tomada de otro proyecto de voz (src/lib/voice.ts, isEcho): mientras la voz de Claude
 habla, el dictado sigue transcribiendo y compara las PALABRAS oídas con el texto que
 Jarvis está diciendo (lo escribe servidor_voz.py en la marca HABLANDO). Se compara
 como bolsa de palabras y no por parecido de cadenas: Whisper destroza el eco, pero
@@ -164,3 +164,53 @@ def restar(oido, sonado):
     if not [w for t in resto for w in normalizar(t).split() if w not in COMUNES]:
         return ""
     return " ".join(resto).strip()
+
+
+# --- recortar el eco dentro de un grupo mixto (22-oct) ------------------------------
+# Caso real: el usuario dijo "Sí." encima de Jarvis y en el mismo grupo entró el eco ("Te he
+# preparado las... Contesta. Contesta tranquilamente."): el grupo no era eco entero, se
+# envió todo como si fuera del usuario. Se trocea por frases y se quitan las que son eco.
+_FRASES = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _datos_dicho(dicho):
+    lista = normalizar(dicho).split()
+    return lista, set(lista), "".join(lista), set(zip(lista, lista[1:]))
+
+
+def _frase_es_eco(frase, lista, suyas, pegado, pares_dicho):
+    """Frase de 3+ palabras que cuadra con lo que dijo Jarvis (criterio más estricto
+    que es_eco: aquí un falso positivo se come palabras del usuario)."""
+    palabras = normalizar(frase).split()
+    if len(palabras) < 3:
+        return False
+    pares = list(zip(palabras, palabras[1:]))
+    if sum(p in pares_dicho for p in pares) / len(pares) >= 0.5:
+        return True
+    distintivas = [w for w in palabras if w not in COMUNES]
+    if len(distintivas) >= 2:
+        return sum(_parecida(w, suyas, pegado) for w in distintivas) / len(distintivas) >= 0.6
+    return all(_parecida(w, suyas, pegado) for w in palabras)
+
+
+def recortar(texto, dicho):
+    """`texto` sin las frases que son eco de `dicho` (lo que dijo Jarvis). Una frase
+    corta ("Sí.") se queda si va antes del eco; detrás de un eco, si son palabras que
+    Jarvis también dijo ("Contesta."), es la cola del mismo eco y se quita."""
+    if not texto or not normalizar(dicho) or normalizar(dicho) == "1":
+        return texto
+    lista, suyas, pegado, pares_dicho = _datos_dicho(dicho)
+    quedan, tras_eco = [], False
+    for frase in _FRASES.split(texto.strip()):
+        if not frase.strip():
+            continue
+        if _frase_es_eco(frase, lista, suyas, pegado, pares_dicho):
+            tras_eco = True
+            continue
+        palabras = normalizar(frase).split()
+        if tras_eco and palabras and len(palabras) < 3 and all(w in suyas for w in palabras):
+            continue
+        quedan.append(frase.strip())
+        if len(palabras) >= 3:
+            tras_eco = False
+    return " ".join(quedan).strip()

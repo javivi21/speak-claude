@@ -27,15 +27,23 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import eleven  # noqa: E402
+import edge  # noqa: E402  voz gratuita de Microsoft (edge-tts), 02-nov
 import espera  # noqa: E402
 import voces  # noqa: E402
 import numpy as np  # noqa: E402
 from pronunciacion import frases_piper  # noqa: E402
 
 RAIZ = Path(__file__).parent
+SIN_SALDO = RAIZ / "SIN_SALDO_ELEVEN"  # existe mientras ElevenLabs da 401; evita repetir el aviso
 PUERTO = 50321
 MODELO = RAIZ / "modelos" / "es_ES-sharvard-medium.onnx"
+# 26-oct: Piper destilado de Chatterbox nº4 (voz "C"). Un solo hablante: F y L no van con él.
+# Volver a sharvard: borrar o renombrar modelos\jarvis_cb.onnx y reiniciar.
+if (RAIZ / "modelos" / "jarvis_cb.onnx").exists():
+    MODELO = RAIZ / "modelos" / "jarvis_cb.onnx"
 MARCA = RAIZ / "HABLANDO"  # el dictado la mira para no oírse a sí mismo
+PAUSADA = RAIZ / "PAUSADA"  # existe mientras Jarvis está callado por el usuario (retoma luego)
+PAUSA_MAX_SIN_LATIDO = 2.0  # s sin que el dictado oiga al usuario tras los que Jarvis retoma
 INACTIVIDAD = 3600  # se apaga tras una hora sin peticiones
 LIMITE_TEXTO = 20000  # lectura textual de respuestas largas
 # Frases de espera ya sintetizadas con la voz activa (03-oct): antes cada una pedía el
@@ -87,12 +95,13 @@ class Salida:
         self.actual, self.pos, self.pendiente = None, 0, 0
         self.stream = None
         self.ultimo_sonido = 0.0
+        self.pausada = False  # 22-oct: el usuario habla -> se congela el búfer sin tirarlo
 
     def _cb(self, outdata, frames, tiempo, estado):
         try:
             n = 0
             with self.lock:
-                while n < frames:
+                while n < frames and not self.pausada:
                     if self.actual is None:
                         if not self.trozos:
                             break
@@ -138,6 +147,7 @@ class Salida:
 
     def vaciar(self):
         with self.lock:
+            self.pausada = False
             self.trozos.clear()
             self.actual, self.pos, self.pendiente = None, 0, 0
 
@@ -162,6 +172,7 @@ class Voz:
         # Piper/onnxruntime NO aguanta varias síntesis a la vez sobre la misma voz:
         # con 30 peticiones simultáneas moría con "access violation". Una cada vez.
         self.sintesis = threading.Lock()
+        self.fijas = {}  # frase normalizada -> audio Chatterbox pregrabado
         self.cache = {}  # (voz, texto) -> audio de las frases de espera
         self.temporizador = None  # frase de espera programada (cmd 'espera')
         self.ultima_espera = ""
@@ -181,9 +192,20 @@ class Voz:
 
     # --- frases de espera -------------------------------------------------------
 
+    def _eleven_en_pausa(self):
+        """ElevenLabs dio 401 hace menos de 10 min: no esperar sus 6 s de timeout en cada frase."""
+        try:
+            return SIN_SALDO.exists() and time.time() - SIN_SALDO.stat().st_mtime < 600
+        except OSError:
+            return False
+
     def _clave_voz(self):
         cfg = eleven.config()
-        return f"eleven-{cfg.get('voz')}" if eleven.activo() else f"piper-{voces.actual()}"
+        if eleven.activo():
+            return f"eleven-{cfg.get('voz')}"
+        if edge.activo():
+            return f"edge-{edge.config().get('voz')}"
+        return f"piper-{voces.actual()}"
 
     def _sintetizar_entera(self, texto):
         """Audio completo de una frase corta, con el motor activo (para la caché)."""
@@ -195,9 +217,44 @@ class Voz:
             except Exception:
                 pass
             return None  # sin red: mejor no cachear Piper bajo la clave de Daniel
+        if edge.activo():
+            try:
+                trozos = [t[0] for t in edge.frases(texto, self.voz.config.sample_rate)]
+                if trozos:
+                    return np.concatenate(trozos)
+            except Exception:
+                pass
+            return None
         with self.sintesis:
             trozos = [t[0] for t in frases_piper(self.voz, texto, 1.0, voces.estilo(None))]
         return np.concatenate(trozos) if trozos else None
+
+    def _fija(self, texto):
+        """Frase fija pregrabada con Chatterbox (muestras/chatterbox/fijas), o None. Prueba 26-oct."""
+        if (RAIZ / "SIN_FIJAS").exists():
+            return None
+        clave = re.sub(r"[^\w ]", "", texto.lower()).strip()
+        if clave in self.fijas:
+            return self.fijas[clave]
+        try:
+            carpeta = RAIZ / "muestras/chatterbox/fijas"
+            idx = json.loads((carpeta / "index.json").read_text(encoding="utf-8"))
+            if clave not in idx:
+                return None
+            import soundfile as sf
+            a, sr = sf.read(str(carpeta / idx[clave]), dtype="float32")
+            if a.ndim > 1:
+                a = a.mean(axis=1)
+            fuerte = np.where(np.abs(a) > 0.02)[0]
+            if len(fuerte):
+                a = a[:fuerte[-1] + int(0.15 * sr)]
+            if sr != self.salida.sr:
+                a = np.interp(np.linspace(0, len(a) - 1, int(len(a) * self.salida.sr / sr)), np.arange(len(a)), a)
+            a = a.astype("float32")
+        except Exception:
+            return None
+        self.fijas[clave] = a
+        return a
 
     def _de_cache(self, texto):
         """Audio de la caché para esta frase y la voz actual, o None (lo crea si puede)."""
@@ -307,7 +364,40 @@ class Voz:
     def parar(self):
         self.salida.vaciar()  # calla al instante (el callback pasa a sacar silencio)
         quitar_marca()
+        _reintentar(lambda: PAUSADA.unlink(missing_ok=True))
         self.prioritario = False
+
+    # --- pausa mientras el usuario habla (22-oct) -------------------------------------
+    # Jarvis calla al instante, se queda con lo que le faltaba por decir y lo retoma
+    # cuando el usuario acaba (el dictado manda 'reanudar' al enviar, 'latido' mientras el usuario
+    # sigue). Sin latidos en PAUSA_MAX_SIN_LATIDO s se retoma solo: nunca se queda mudo.
+
+    def pausar(self):
+        with self.lock:
+            if self.salida.pausada or self.salida.vacia():
+                return "nada que pausar" if not self.salida.pausada else "ya pausada"
+            self.salida.pausada = True
+            self.ultimo_latido = time.time()
+            self.texto_pausado = getattr(self, "texto_marca", "")
+            quitar_marca()  # sin audio saliendo, el dictado vuelve a oír con normalidad
+            _reintentar(lambda: PAUSADA.write_text(str(time.time()), encoding="utf-8"))
+        return "pausada"
+
+    def reanudar(self):
+        with self.lock:
+            if not self.salida.pausada:
+                return "no estaba pausada"
+            self.salida.pausada = False
+            if not self.salida.vacia():
+                poner_marca(self.texto_pausado or "1")
+            _reintentar(lambda: PAUSADA.unlink(missing_ok=True))
+        return "reanudada"
+
+    def vigilar_pausa(self):
+        while True:
+            time.sleep(0.5)
+            if self.salida.pausada and time.time() - self.ultimo_latido > PAUSA_MAX_SIN_LATIDO:
+                self.reanudar()
 
     def hablar(self, texto, prioridad=False, velocidad=1.0, cual=None, es_espera=False):
         self.ultimo_uso = time.time()
@@ -327,16 +417,52 @@ class Voz:
         antes = self.cancelaciones
         primero = None
         self.motor = "piper"
-        guardado = self._de_cache(texto) if cual is None and velocidad == 1.0 else None
+        fija = self._fija(texto) if cual is None and velocidad == 1.0 else None
+        guardado = fija if fija is not None else self._de_cache(texto) if cual is None and velocidad == 1.0 else None
         if guardado is not None:
-            frases, primero, self.motor = iter(()), (guardado,), "cache"
-        elif eleven.activo():  # Daniel (ElevenLabs); si falla antes de sonar, Piper
+            frases, primero, self.motor = iter(()), (guardado,), ("chatterbox" if fija is not None else "cache")
+        elif eleven.activo() and not self._eleven_en_pausa():  # Daniel (ElevenLabs); si falla antes de sonar, Piper
             frases = eleven.frases(texto, self.voz.config.sample_rate)
             try:
                 primero = next(frases, None)
                 self.motor = "eleven" if primero is not None else "piper"
             except Exception as e:
-                primero, self.motor = None, f"piper (eleven falló: {type(e).__name__})"
+                primero, self.motor = None, f"piper (eleven falló: {type(e).__name__}: {e})"[:200]
+                # 401 = sin saldo (o clave revocada): el usuario pidió que se le avise, una vez hasta que vuelva
+                if "401" in str(e) and not SIN_SALDO.exists():
+                    try:
+                        SIN_SALDO.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
+                    except OSError:
+                        pass
+                    texto = "Aviso: se ha acabado el saldo de ElevenLabs, hablo con la voz de respaldo. " + texto
+                elif "401" in str(e):  # sigue sin saldo tras el reintento: renueva la pausa
+                    try:
+                        SIN_SALDO.touch()
+                    except OSError:
+                        pass
+            if self.motor == "eleven" and SIN_SALDO.exists():
+                try:
+                    SIN_SALDO.unlink()
+                except OSError:
+                    pass
+            if self.motor != "eleven":  # queda rastro: si no, "no suena Daniel" no se puede diagnosticar
+                try:
+                    with open(RAIZ / "hook.log", "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} motor: {self.motor}\n")
+                except OSError:
+                    pass
+        elif edge.activo():  # Álvaro (edge-tts, gratis); si falla antes de sonar, Piper
+            frases = edge.frases(texto, self.voz.config.sample_rate)
+            try:
+                primero = next(frases, None)
+                self.motor = "edge" if primero is not None else "piper"
+            except Exception as e:
+                primero, self.motor = None, f"piper (edge falló: {type(e).__name__}: {e})"[:200]
+                try:
+                    with open(RAIZ / "hook.log", "a", encoding="utf-8") as f:
+                        f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} motor: {self.motor}\n")
+                except OSError:
+                    pass
         if primero is None:
             # el estilo se lee del disco en cada petición: cambiar de voz no exige reiniciar
             frases = self._uno_a_uno(frases_piper(self.voz, texto, velocidad, voces.estilo(cual)))
@@ -358,6 +484,7 @@ class Voz:
             self.generacion += 1
             mia = self.generacion
             try:
+                self.texto_marca = texto
                 poner_marca(texto)  # el dictado compara lo oído con esto (filtro de eco)
                 self.salida.preparar()
                 self.salida.encolar(primero[0])
@@ -476,6 +603,13 @@ def atender(conn, voz):
             resp = "ok"
         elif cmd == "narrar":
             resp = voz.narrar(pet.get("texto", ""))
+        elif cmd == "pausar":
+            resp = voz.pausar()
+        elif cmd == "reanudar":
+            resp = voz.reanudar()
+        elif cmd == "latido":
+            voz.ultimo_latido = time.time()
+            resp = "ok"
         elif cmd == "parar":
             voz.programar_espera(0)
             with voz.lock:
@@ -524,6 +658,11 @@ def main():
     srv.settimeout(60)
     quitar_marca()  # marca huérfana de un cierre anterior
     voz = Voz()
+    voz.ultimo_latido = 0.0
+    PAUSADA.unlink(missing_ok=True)
+    threading.Thread(target=voz.vigilar_pausa, daemon=True).start()
+    if edge.activo():  # 23-nov: servicio edge-tts ya caliente, la primera frase no paga el arranque
+        threading.Thread(target=edge.calentar, daemon=True).start()
     while True:
         try:
             conn, _ = srv.accept()

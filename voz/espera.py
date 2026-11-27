@@ -1,6 +1,6 @@
 """Mientras Claude trabaja: narración de lo que va haciendo + relleno si hay silencio.
 
-Idea de otro proyecto de voz (habla mientras Claude escribe), adaptada
+Idea de otro proyecto de voz (habla mientras Claude escribe, src/lib/fillers.ts), adaptada
 a Claude Code el 03-oct-2026 tras quejarse el usuario de que "dame un momento" / "voy con
 ello" sonaban repetitivas y luego el momento se hacía eterno.
 
@@ -72,8 +72,8 @@ def tipo_mensaje(texto):
 
 
 # Relleno: solo suena si hay silencio largo (la narración va primero). Al estilo de
-# el usuario, variadas, sin "voy con ello" / "dame un momento" (03-oct: "no me gusta nada").
-# el usuario puede dictar más: añadirlas aquí; el servidor las sintetiza y guarda solo.
+# El usuario, variadas, sin "voy con ello" / "dame un momento" (03-oct: "no me gusta nada").
+# El usuario puede dictar más: añadirlas aquí; el servidor las sintetiza y guarda solo.
 FRASES = [
     "A ver, esto tiene miga.",
     "Esto lleva un poquito más.",

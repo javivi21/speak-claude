@@ -1,4 +1,4 @@
-# speak-claude: instalador guiado (Windows 10/11). Haz doble clic en instalar.cmd o ejecuta:
+﻿# speak-claude: instalador guiado (Windows 10/11). Haz doble clic en instalar.cmd o ejecuta:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File instalar.ps1 [-SoloVoz] [-SinGPU]
 # Instala Python si falta, crea los entornos, descarga los modelos, te ayuda con ElevenLabs (opcional),
 # conecta Claude Code y arranca la voz. Casi todo se decide solo; las preguntas se contestan con Enter.
@@ -48,7 +48,13 @@ Write-Host "   listo"
 
 # 2. Voz de Claude
 Paso "2/5  Voz de Claude (se queda en tu ordenador)"
-Entorno "voz" @("piper-tts", "sounddevice", "soundfile", "numpy")
+Entorno "voz" @("piper-tts", "sounddevice", "soundfile", "numpy", "edge-tts")
+# Voz por defecto: Edge (Microsoft, gratis, necesita internet). Pasa el MP3 a audio con ffmpeg.
+if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -and
+    -not (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Links\ffmpeg.exe")) {
+    Write-Host "   instalando ffmpeg con winget (para la voz Edge)..."
+    winget install -e --id Gyan.FFmpeg --silent --accept-package-agreements --accept-source-agreements | Out-Null
+}
 $hf = "https://huggingface.co/rhasspy/piper-voices/resolve/main/es/es_ES/sharvard/medium"
 Descarga "$hf/es_ES-sharvard-medium.onnx" (Join-Path $raiz "voz\modelos\es_ES-sharvard-medium.onnx")
 Descarga "$hf/es_ES-sharvard-medium.onnx.json" (Join-Path $raiz "voz\modelos\es_ES-sharvard-medium.onnx.json")
@@ -74,7 +80,7 @@ if (-not $SoloVoz) {
 
 # 4. ElevenLabs (opcional)
 Paso "4/5  Voz más natural con ElevenLabs (opcional, hay plan gratis)"
-Write-Host "   Sin esto Claude habla con una voz gratuita que ya funciona bien."
+Write-Host "   Sin esto Claude habla con la voz gratuita de Edge (Álvaro); sin internet, con Piper."
 if (Si "   ¿Quieres probar ElevenLabs?" $false) {
     Write-Host "`n   Te abro la página de claves. Solo tienes que:"
     Write-Host "     1. Entrar o crear tu cuenta gratis."

@@ -30,6 +30,10 @@ RAIZ = Path(__file__).parent
 MODELO = RAIZ / "modelos" / "nemo_en_titanet_large.onnx"
 MUESTRAS = RAIZ / "muestras_voz"
 PERFILES = RAIZ / "perfiles_voz.npz"
+# 27-oct: caché de huellas por muestra (clave tamaño+fecha del wav, sobrevive al renombrado
+# de _reetiquetar). Antes "aprender" recalculaba TODAS las muestras (3.700) dos veces cada
+# 20 frases: 2-4 núcleos al 100 % casi continuo y la CPU a 78 °C. Borrar el archivo = recálculo.
+CACHE_HUELLAS = RAIZ / "huellas_cache.pkl"
 SR = 16000
 MIN_SEGUNDOS = 0.5  # menos audio que esto no da una huella fiable
 
@@ -64,6 +68,33 @@ class Huellas:
         if PERFILES.exists():
             d = np.load(PERFILES)
             self.perfiles = {k: d[k] for k in d.files}
+        self.cache, self.usadas = {}, set()
+        try:
+            import pickle
+            self.cache = pickle.loads(CACHE_HUELLAS.read_bytes())
+        except Exception:
+            pass
+
+    def huellas_wav(self, ruta):
+        """Huellas de las ventanas con voz de un wav, de la caché si ya se calcularon."""
+        st = ruta.stat()
+        clave = f"{st.st_size}_{st.st_mtime_ns}"
+        self.usadas.add(clave)
+        if clave not in self.cache:
+            self.cache[clave] = [v for v in (self.huella(t) for t in ventanas(leer_wav(ruta)))
+                                 if v is not None]
+        return self.cache[clave]
+
+    def guardar_cache(self):
+        """Guarda solo las huellas de muestras que siguen existiendo."""
+        import pickle
+        try:
+            datos = {k: v for k, v in self.cache.items() if k in self.usadas}
+            tmp = CACHE_HUELLAS.with_suffix(".tmp")
+            tmp.write_bytes(pickle.dumps(datos))
+            tmp.replace(CACHE_HUELLAS)
+        except OSError:
+            pass
 
     def huella(self, audio):
         """Vector unitario del hablante, o None si el trozo es demasiado corto."""
@@ -118,10 +149,9 @@ def cargar_vectores(h):
     for nombre, et in sorted(etiquetas().items()):
         if et in vecs:
             try:  # el dictado borra las muestras más viejas (MUESTRAS_MAX) mientras se lee
-                audio = leer_wav(MUESTRAS / f"{nombre}.wav")
+                hs = h.huellas_wav(MUESTRAS / f"{nombre}.wav")
             except FileNotFoundError:
                 continue
-            hs = [v for v in (h.huella(t) for t in ventanas(audio)) if v is not None]
             if hs:
                 vecs[et].append((nombre, hs))
     return vecs
@@ -178,7 +208,7 @@ OTROS_PARECIDO = 0.30  # por debajo: otra persona
 # esto (otra persona o un invento de Whisper sobre ruido, como "¡Gracias!"): ajenos
 # medidos <= 0,18, el usuario rechazado ~0,8 % de las ventanas.
 OTRA_PERSONA = 0.35  # 03-oct 14:53: subido de 0,25; un vídeo de fondo dio 0,06-0,23 y una
-# frase suya se coló. el usuario en sus muestras: mínimo 0,41, mediana 0,79
+# frase suya se coló. El usuario en sus muestras: mínimo 0,41, mediana 0,79
 REGISTRO = RAIZ / "aprendizaje.log"
 
 
@@ -240,8 +270,10 @@ def aprender(log=print):
     for nombre, et in sorted(etiquetas().items()):
         if et != "solo":
             continue
-        hs = [x for x in (h.huella(t) for t in ventanas(leer_wav(MUESTRAS / f"{nombre}.wav")))
-              if x is not None]
+        try:
+            hs = h.huellas_wav(MUESTRAS / f"{nombre}.wav")
+        except FileNotFoundError:
+            continue
         if not hs:
             continue
         par = float(np.mean([x @ h.perfiles["usuario"] for x in hs]))
@@ -256,6 +288,7 @@ def aprender(log=print):
     for nombre, nueva, _, _ in cambios:
         _reetiquetar(nombre, nueva)
     vecs = cargar_vectores(h)
+    h.guardar_cache()
     despues = _evaluar(vecs)
     nj = sum(c[1] == "usuario" for c in cambios)
     no = sum(c[1] == "otros" for c in cambios)

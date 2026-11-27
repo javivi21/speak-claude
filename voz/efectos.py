@@ -113,6 +113,33 @@ def reverb(x, sr, seg=0.3, mezcla=0.15):
     return ((1 - mezcla) * seco + mezcla * mojado * (np.std(x) / (np.std(mojado) + 1e-9))).astype("float32")
 
 
+def graves(x, sr, db=4.0, corte=250.0):
+    """Realce suave de graves (estantería): +db por debajo de 'corte', transición en una octava."""
+    n = len(x)
+    if n < 64:
+        return x
+    tam = 1 << int(np.ceil(np.log2(n)))
+    f = np.fft.rfftfreq(tam, 1 / sr)
+    # 1 bajo corte/√2, 0 sobre corte·√2, rampa en escala logarítmica entre medias
+    t = np.clip((np.log2(np.maximum(f, 1.0) / corte) + 0.5), 0.0, 1.0)
+    g = 10 ** (db * 0.5 * (1 + np.cos(np.pi * t)) / 20)
+    return np.fft.irfft(np.fft.rfft(x, tam) * g, tam)[:n].astype("float32")
+
+
+def campana(x, sr, bandas):
+    """Ecualizador de campanas: bandas = [[frecuencia, db, ancho_en_octavas], ...]."""
+    n = len(x)
+    if n < 64 or not bandas:
+        return x
+    tam = 1 << int(np.ceil(np.log2(n)))
+    f = np.maximum(np.fft.rfftfreq(tam, 1 / sr), 1.0)
+    db = np.zeros_like(f)
+    for fc, g, ancho in bandas:
+        d = np.log2(f / fc) / (ancho / 2)  # -1..1 dentro de la campana
+        db += g * np.where(np.abs(d) < 1, 0.5 * (1 + np.cos(np.pi * d)), 0.0)
+    return np.fft.irfft(np.fft.rfft(x, tam) * 10 ** (db / 20), tam)[:n].astype("float32")
+
+
 def aplicar(x, sr, receta):
     """Aplica una receta y deja el pico en 0,95 para no saturar."""
     if not receta:
@@ -120,6 +147,10 @@ def aplicar(x, sr, receta):
     y = x.astype("float32")
     if receta.get("tono"):
         y = cambiar_tono(y, sr, receta["tono"])
+    if receta.get("graves"):
+        y = graves(y, sr, **receta["graves"])
+    if receta.get("campana"):
+        y = campana(y, sr, receta["campana"])
     if receta.get("pixel"):
         y = pixel(y, sr, **receta["pixel"])
     if receta.get("metal"):

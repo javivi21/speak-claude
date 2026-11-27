@@ -1,7 +1,7 @@
 """voz: lee un texto en voz alta con Piper (local, sin internet).
 
 Uso:
-  .venv\\Scripts\\python.exe hablar.py --voz sharvard "Hola"
+  .venv\\Scripts\\python.exe hablar.py --voz sharvard "Hola el usuario"
 Opciones: --guardar ruta.wav  --sin-audio  --velocidad 1.0
 """
 import argparse
